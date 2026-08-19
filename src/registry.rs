@@ -16,6 +16,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use ohos_sys_opaque_types::OHNativeWindow;
+#[cfg(feature = "keyboard")]
+use xcomponent_sys::keyboard_types_compat::{KeyEventConverter, ModifierState};
 use xcomponent_sys::{
     OH_NativeXComponent, OH_NativeXComponent_KeyEvent, OH_NativeXComponent_TouchEvent,
 };
@@ -23,10 +25,21 @@ use xcomponent_sys::{
 use crate::log::warn;
 use crate::{KeyEvent, XComponent, XComponentHandler, XComponentInstanceId};
 
+/// Inputs for the key decode step, polled from the platform by the trampoline
+/// layer (or synthesized in tests).
+#[cfg(feature = "keyboard")]
+pub(crate) type KeyDecodeInput = (
+    xcomponent_sys::OH_NativeXComponent_KeyAction,
+    xcomponent_sys::OH_NativeXComponent_KeyCode,
+    ModifierState,
+);
+
 #[derive(Clone)]
 pub(crate) struct Entry {
     pub(crate) instance_id: XComponentInstanceId,
     pub(crate) handler: Arc<dyn XComponentHandler>,
+    #[cfg(feature = "keyboard")]
+    pub(crate) converter: Arc<Mutex<KeyEventConverter>>,
 }
 
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
@@ -52,6 +65,8 @@ pub(crate) fn insert(
             vacant.insert(Entry {
                 instance_id,
                 handler,
+                #[cfg(feature = "keyboard")]
+                converter: Arc::new(Mutex::new(KeyEventConverter::new())),
             });
             Ok(instance_id)
         }
@@ -129,6 +144,7 @@ pub(crate) fn key_event(
     component: NonNull<OH_NativeXComponent>,
     window: NonNull<OHNativeWindow>,
     event: NonNull<OH_NativeXComponent_KeyEvent>,
+    #[cfg(feature = "keyboard")] decode_input: impl FnOnce() -> Option<KeyDecodeInput>,
 ) {
     let Some(entry) = snapshot(component.as_ptr() as usize, "KeyEvent") else {
         return;
@@ -136,6 +152,23 @@ pub(crate) fn key_event(
     let xc = XComponent::with_id(component, window, entry.instance_id);
     let key_event = KeyEvent::from_raw(event);
     entry.handler.on_key_event(&xc, &key_event);
+    #[cfg(feature = "keyboard")]
+    {
+        let Some((action, code, modifiers)) = decode_input() else {
+            return;
+        };
+        // Convert unconditionally so the converter's repeat/Meta state sees
+        // every event; the converter lock is dropped before the handler runs.
+        let decoded = entry
+            .converter
+            .lock()
+            .unwrap()
+            .convert(action, code, modifiers);
+        match decoded {
+            Some(decoded) => entry.handler.on_decoded_key_event(&xc, decoded),
+            None => warn!("Skipping decoded key event for unknown key action {action:?}"),
+        }
+    }
 }
 
 pub(crate) fn focus(component: NonNull<OH_NativeXComponent>, window: NonNull<OHNativeWindow>) {
@@ -151,6 +184,10 @@ pub(crate) fn blur(component: NonNull<OH_NativeXComponent>, window: NonNull<OHNa
         return;
     };
     let xc = XComponent::with_id(component, window, entry.instance_id);
+    // Key state cannot be observed while unfocused; reset the decoder so
+    // repeat/Meta tracking doesn't go stale across the focus loss.
+    #[cfg(feature = "keyboard")]
+    entry.converter.lock().unwrap().clear();
     entry.handler.on_blur(&xc);
 }
 
@@ -168,6 +205,8 @@ mod tests {
         SurfaceDestroyed(Option<XComponentInstanceId>),
         Touch,
         RawKey(Option<XComponentInstanceId>),
+        #[cfg(feature = "keyboard")]
+        DecodedKey(keyboard_types::KeyboardEvent),
         Focus,
         Blur,
     }
@@ -208,6 +247,11 @@ mod tests {
             self.push(Event::RawKey(xc.instance_id()));
         }
 
+        #[cfg(feature = "keyboard")]
+        fn on_decoded_key_event(&self, _xc: &XComponent, event: keyboard_types::KeyboardEvent) {
+            self.push(Event::DecodedKey(event));
+        }
+
         fn on_focus(&self, _xc: &XComponent) {
             self.push(Event::Focus);
         }
@@ -227,6 +271,15 @@ mod tests {
 
     fn key_event_ptr() -> NonNull<OH_NativeXComponent_KeyEvent> {
         NonNull::new(without_provenance_mut(0xe000)).unwrap()
+    }
+
+    /// Dispatches a raw key event; with the `keyboard` feature the decode
+    /// input poll fails, so no decoded event is delivered.
+    fn dispatch_key_without_decode_input(addr: usize) {
+        #[cfg(not(feature = "keyboard"))]
+        key_event(component(addr), window(), key_event_ptr());
+        #[cfg(feature = "keyboard")]
+        key_event(component(addr), window(), key_event_ptr(), || None);
     }
 
     #[test]
@@ -262,7 +315,7 @@ mod tests {
         surface_changed(component(addr), window());
         touch_event(component(addr), window(), unsafe { core::mem::zeroed() });
         focus(component(addr), window());
-        key_event(component(addr), window(), key_event_ptr());
+        dispatch_key_without_decode_input(addr);
         blur(component(addr), window());
         assert_eq!(
             handler.events(),
@@ -286,7 +339,7 @@ mod tests {
         surface_destroyed(component(addr), window());
         assert_eq!(handler.events(), vec![Event::SurfaceDestroyed(Some(id))]);
         // Entry is gone: further events are ignored.
-        key_event(component(addr), window(), key_event_ptr());
+        dispatch_key_without_decode_input(addr);
         assert_eq!(handler.events(), vec![Event::SurfaceDestroyed(Some(id))]);
         assert!(remove(addr).is_none());
     }
@@ -297,5 +350,147 @@ mod tests {
         surface_created(component(addr), window());
         touch_event(component(addr), window(), unsafe { core::mem::zeroed() });
         surface_destroyed(component(addr), window());
+    }
+
+    #[cfg(feature = "keyboard")]
+    mod keyboard {
+        use keyboard_types::{Code, Key, KeyState, Modifiers, NamedKey};
+        use xcomponent_sys::OH_NativeXComponent_KeyAction as KeyAction;
+        use xcomponent_sys::OH_NativeXComponent_KeyCode as KeyCode;
+        use xcomponent_sys::keyboard_types_compat::ModifierState;
+
+        use super::*;
+
+        const DOWN: KeyAction = KeyAction::OH_NATIVEXCOMPONENT_KEY_ACTION_DOWN;
+        const UP: KeyAction = KeyAction::OH_NATIVEXCOMPONENT_KEY_ACTION_UP;
+        const UNKNOWN: KeyAction = KeyAction::OH_NATIVEXCOMPONENT_KEY_ACTION_UNKNOWN;
+
+        fn dispatch_key(addr: usize, action: KeyAction, code: KeyCode, modifiers: ModifierState) {
+            key_event(component(addr), window(), key_event_ptr(), || {
+                Some((action, code, modifiers))
+            });
+        }
+
+        fn decoded_events(handler: &TestHandler) -> Vec<keyboard_types::KeyboardEvent> {
+            handler
+                .events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    Event::DecodedKey(decoded) => Some(decoded),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        #[test]
+        fn raw_key_then_decoded_key_ordering() {
+            let addr = 0x7000;
+            let handler = Arc::new(TestHandler::default());
+            let id = insert(addr, handler.clone()).unwrap();
+            dispatch_key(
+                addr,
+                DOWN,
+                KeyCode::KEY_A,
+                ModifierState {
+                    shift: true,
+                    ..Default::default()
+                },
+            );
+            let events = handler.events();
+            assert_eq!(events.len(), 2);
+            assert_eq!(events[0], Event::RawKey(Some(id)));
+            let Event::DecodedKey(decoded) = &events[1] else {
+                panic!("expected decoded key event, got {:?}", events[1]);
+            };
+            assert_eq!(decoded.state, KeyState::Down);
+            assert_eq!(decoded.key, Key::Character("A".into()));
+            assert_eq!(decoded.code, Code::KeyA);
+            assert_eq!(decoded.modifiers, Modifiers::SHIFT);
+            assert!(!decoded.repeat);
+            remove(addr);
+        }
+
+        #[test]
+        fn repeat_detection_through_dispatch() {
+            let addr = 0x8000;
+            let handler = Arc::new(TestHandler::default());
+            insert(addr, handler.clone()).unwrap();
+            let no_modifiers = ModifierState::default();
+            dispatch_key(addr, DOWN, KeyCode::KEY_B, no_modifiers);
+            dispatch_key(addr, DOWN, KeyCode::KEY_B, no_modifiers);
+            dispatch_key(addr, UP, KeyCode::KEY_B, no_modifiers);
+            dispatch_key(addr, DOWN, KeyCode::KEY_B, no_modifiers);
+            let repeats: Vec<bool> = decoded_events(&handler)
+                .iter()
+                .map(|event| event.repeat)
+                .collect();
+            assert_eq!(repeats, vec![false, true, false, false]);
+            remove(addr);
+        }
+
+        #[test]
+        fn meta_is_tracked_and_blur_resets_converter_state() {
+            let addr = 0x9000;
+            let handler = Arc::new(TestHandler::default());
+            insert(addr, handler.clone()).unwrap();
+            let no_modifiers = ModifierState::default();
+            // Meta has no platform modifier bit; the converter tracks it from
+            // key transitions.
+            dispatch_key(addr, DOWN, KeyCode::KEY_META_LEFT, no_modifiers);
+            dispatch_key(addr, DOWN, KeyCode::KEY_A, no_modifiers);
+            // Blur while Meta and A are still down: converter state resets.
+            blur(component(addr), window());
+            dispatch_key(addr, DOWN, KeyCode::KEY_A, no_modifiers);
+            let decoded = decoded_events(&handler);
+            assert_eq!(decoded.len(), 3);
+            assert_eq!(decoded[0].key, Key::Named(NamedKey::Meta));
+            assert!(decoded[0].modifiers.contains(Modifiers::META));
+            assert!(decoded[1].modifiers.contains(Modifiers::META));
+            // After blur: Meta no longer considered pressed, A is not a repeat.
+            assert!(!decoded[2].modifiers.contains(Modifiers::META));
+            assert!(!decoded[2].repeat);
+            assert_eq!(
+                handler.events().last(),
+                Some(&Event::DecodedKey(decoded[2].clone()))
+            );
+            remove(addr);
+        }
+
+        #[test]
+        fn converter_state_is_per_instance() {
+            let (a, b) = (0xa000, 0xb000);
+            let handler = Arc::new(TestHandler::default());
+            insert(a, handler.clone()).unwrap();
+            insert(b, handler.clone()).unwrap();
+            let no_modifiers = ModifierState::default();
+            dispatch_key(a, DOWN, KeyCode::KEY_C, no_modifiers);
+            dispatch_key(b, DOWN, KeyCode::KEY_C, no_modifiers);
+            let decoded = decoded_events(&handler);
+            assert_eq!(decoded.len(), 2);
+            assert!(!decoded[0].repeat);
+            assert!(!decoded[1].repeat);
+            remove(a);
+            remove(b);
+        }
+
+        #[test]
+        fn unknown_action_skips_decoded_event() {
+            let addr = 0xc000;
+            let handler = Arc::new(TestHandler::default());
+            let id = insert(addr, handler.clone()).unwrap();
+            dispatch_key(addr, UNKNOWN, KeyCode::KEY_A, ModifierState::default());
+            assert_eq!(handler.events(), vec![Event::RawKey(Some(id))]);
+            remove(addr);
+        }
+
+        #[test]
+        fn failed_decode_input_poll_skips_decoded_event() {
+            let addr = 0xd000;
+            let handler = Arc::new(TestHandler::default());
+            let id = insert(addr, handler.clone()).unwrap();
+            dispatch_key_without_decode_input(addr);
+            assert_eq!(handler.events(), vec![Event::RawKey(Some(id))]);
+            remove(addr);
+        }
     }
 }

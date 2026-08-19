@@ -13,12 +13,20 @@ log = { version = "0.4.21", optional = true }
 xcomponent-sys = { version = "0.4.0", features = ["api-20"] }
 ohos-sys-opaque-types = "0.1.10"
 napi-ohos = { version = "1.2", optional = true }
+keyboard-types = { version = "0.8", optional = true }
 
 [features]
 log = ["dep:log"]
 ## Adds `register_xcomponent_callbacks` to register XComponent callbacks from a napi module init.
 ## Note: napi-ohos has a higher MSRV (1.88) than this crate.
 register = ["dep:napi-ohos"]
+## Decodes key events into `keyboard_types::KeyboardEvent` and delivers them via
+## `XComponentHandler::on_decoded_key_event`.
+keyboard = [
+    "dep:keyboard-types",
+    "xcomponent-sys/keyboard-types",
+    "log",
+]
 api-21 = ["xcomponent-sys/api-21"]
 api-22 = ["api-21", "xcomponent-sys/api-22"]
 api-23 = ["api-22", "xcomponent-sys/api-23"]

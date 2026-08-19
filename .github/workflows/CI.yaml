@@ -27,6 +27,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test
       - run: cargo test --features log
+      - run: cargo test --features keyboard
       - run: cargo test --doc --all-features
 
   ohos-check:
@@ -39,6 +40,7 @@ jobs:
           - ""
           - "--features log"
           - "--features register"
+          - "--features keyboard"
           - "--features api-21"
           - "--features api-23"
           - "--all-features"
@@ -59,7 +61,7 @@ jobs:
           targets: aarch64-unknown-linux-ohos
       # The `register` feature is excluded: napi-ohos requires Rust 1.88.
       - run: cargo check
-      - run: cargo check --target aarch64-unknown-linux-ohos --features log,api-23
+      - run: cargo check --target aarch64-unknown-linux-ohos --features keyboard,api-23
 
   docs:
     name: Build Documentation

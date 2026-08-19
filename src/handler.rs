@@ -24,6 +24,21 @@ pub trait XComponentHandler: Send + Sync + 'static {
     /// Raw key event; see `on_decoded_key_event` for the convenience variant
     /// most embedders want.
     fn on_key_event(&self, _xc: &XComponent, _event: &KeyEvent) {}
+    /// Key event decoded into a [`keyboard_types::KeyboardEvent`] (repeat
+    /// detection, modifiers including tracked Meta, US-layout key value).
+    ///
+    /// Called for every key event, directly after
+    /// [`on_key_event`](Self::on_key_event) — both methods always run, and
+    /// the decoder state is fed every event regardless of which one is
+    /// overridden. Not called when decoding fails (e.g. unknown key action).
+    #[cfg(feature = "keyboard")]
+    #[cfg_attr(docsrs, doc(cfg(feature = "keyboard")))]
+    fn on_decoded_key_event(&self, _xc: &XComponent, _event: keyboard_types::KeyboardEvent) {}
     fn on_focus(&self, _xc: &XComponent) {}
+    /// The XComponent lost focus.
+    ///
+    /// With the `keyboard` feature the key decoder state is reset before this
+    /// is called: keys cannot be observed while unfocused, so pressed-key and
+    /// Meta tracking would go stale.
     fn on_blur(&self, _xc: &XComponent) {}
 }

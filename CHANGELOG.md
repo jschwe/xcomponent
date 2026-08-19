@@ -2,7 +2,24 @@
 
 ## 0.2.0 (unreleased)
 
-Breaking release.
+Breaking release turning the crate into a full lifecycle abstraction over
+`OH_NativeXComponent`.
+
+New functionality:
+
+- `XComponentHandler` trait covering the surface lifecycle, touch, key,
+  focus and blur callbacks, registered via the new `register()` napi entry
+  point (feature `register`) or the `unsafe attach_raw()` escape hatch.
+  Instances are deregistered automatically after `OnSurfaceDestroyed`.
+- `XComponentInstanceId` (never reused) for routing when one handler serves
+  multiple XComponent instances; available via `XComponent::instance_id()`.
+- `KeyEvent` view over `OH_NativeXComponent_KeyEvent` with safe getters.
+- `keyboard` feature: key events are additionally decoded
+  into `keyboard_types::KeyboardEvent` (repeat detection, modifiers with
+  tracked Meta, US-layout key values) and delivered via
+  `XComponentHandler::on_decoded_key_event`; decoder state is reset on blur.
+
+Breaking changes:
 
 - Raised the MSRV to 1.85 and switched to edition 2024.
   The `register` feature additionally requires Rust 1.88 (MSRV of napi-ohos).

@@ -37,6 +37,8 @@
 //! * log: Outputs error and diagnostic messages via the `log` crate if enabled.
 //! * register: Add [`register`] and [`register_xcomponent_callbacks`] to register XComponent
 //!   callbacks from a napi module init function.
+//! * keyboard: Decode key events into [`keyboard_types::KeyboardEvent`] values delivered via
+//!   `XComponentHandler::on_decoded_key_event`. Requires OpenHarmony API level 20.
 //! * api-11 ... api-23: Forwarded to the corresponding `xcomponent-sys` API-level features.
 //!
 //! [XComponent]: https://gitee.com/openharmony/docs/blob/master/zh-cn/application-dev/ui/napi-xcomponent-guidelines.md
@@ -48,6 +50,9 @@ use xcomponent_sys::OH_NativeXComponent;
 #[cfg(target_env = "ohos")]
 use xcomponent_sys::OH_NativeXComponent_TouchEvent;
 
+#[cfg(feature = "keyboard")]
+#[cfg_attr(docsrs, doc(cfg(feature = "keyboard")))]
+pub use keyboard_types;
 pub use ohos_sys_opaque_types::OHNativeWindow;
 pub use xcomponent_sys;
 

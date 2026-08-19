@@ -157,7 +157,69 @@ extern "C" fn on_key_event(component: *mut OH_NativeXComponent, window: *mut c_v
         error!("OH_NativeXComponent_GetKeyEvent returned a null event");
         return;
     };
+    #[cfg(not(feature = "keyboard"))]
     registry::key_event(component, window, event);
+    #[cfg(feature = "keyboard")]
+    registry::key_event(component, window, event, || poll_key_decode_input(event));
+}
+
+/// Polls action, key code, modifier bits and lock states for the decode step.
+///
+/// A failed action or key code read aborts decoding; failed modifier or lock
+/// state reads default to false with a single warning.
+#[cfg(feature = "keyboard")]
+fn poll_key_decode_input(
+    event: NonNull<OH_NativeXComponent_KeyEvent>,
+) -> Option<registry::KeyDecodeInput> {
+    use xcomponent_sys::keyboard_types_compat::ModifierState;
+
+    // `ArkUI_ModifierKeyName` bits; the enum has no Meta bit.
+    const MODIFIER_KEY_CTRL: u64 = 1 << 0;
+    const MODIFIER_KEY_SHIFT: u64 = 1 << 1;
+    const MODIFIER_KEY_ALT: u64 = 1 << 2;
+
+    let key_event = crate::KeyEvent::from_raw(event);
+    let action = key_event
+        .action()
+        .inspect_err(|res| {
+            warn!("Skipping decoded key event: GetKeyEventAction failed with {res}");
+        })
+        .ok()?;
+    let code = key_event
+        .code()
+        .inspect_err(|res| {
+            warn!("Skipping decoded key event: GetKeyEventCode failed with {res}");
+        })
+        .ok()?;
+    let mut poll_failed = false;
+    let modifier_keys = key_event.modifier_key_states().unwrap_or_else(|_| {
+        poll_failed = true;
+        0
+    });
+    let mut lock_state = |value: Result<bool, i32>| {
+        value.unwrap_or_else(|_| {
+            poll_failed = true;
+            false
+        })
+    };
+    let caps_lock = lock_state(key_event.caps_lock());
+    let num_lock = lock_state(key_event.num_lock());
+    let scroll_lock = lock_state(key_event.scroll_lock());
+    if poll_failed {
+        warn!("Polling modifier/lock key states failed (partially); defaulting to unset");
+    }
+    let modifiers = ModifierState {
+        shift: modifier_keys & MODIFIER_KEY_SHIFT != 0,
+        ctrl: modifier_keys & MODIFIER_KEY_CTRL != 0,
+        alt: modifier_keys & MODIFIER_KEY_ALT != 0,
+        // No Meta bit in `ArkUI_ModifierKeyName`; the converter tracks Meta
+        // from key transitions instead.
+        meta: None,
+        caps_lock,
+        num_lock,
+        scroll_lock,
+    };
+    Some((action, code, modifiers))
 }
 
 extern "C" fn on_focus(component: *mut OH_NativeXComponent, window: *mut c_void) {
