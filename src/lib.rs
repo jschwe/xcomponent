@@ -2,8 +2,11 @@
 //!
 //! ## Example
 //! ```
-//! # use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent;
-//! # use core::ffi::c_void;
+//! # #[cfg(target_env = "ohos")]
+//! # mod example {
+//! use core::ffi::c_void;
+//! use xcomponent_sys::OH_NativeXComponent;
+//!
 //! pub extern "C" fn on_surface_created_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
 //!     let xc = xcomponent::XComponent::new(xcomponent, window).expect("Invalid XC");
 //!     let size = xc.size();
@@ -18,24 +21,26 @@
 //!      let touch_event = xc.get_touch_event().unwrap();
 //!      // Handle the touch event ....
 //! }
+//! # }
 //! ```
 //!
 //! ## Features
 //!
 //! * log: Outputs error and diagnostic messages via the `log` crate if enabled.
 //! * register: Add `register_xcomponent_callbacks` function to register XComponent callbacks.
+//! * api-11 ... api-23: Forwarded to the corresponding `xcomponent-sys` API-level features.
 //!
 //! [XComponent]: https://gitee.com/openharmony/docs/blob/master/zh-cn/application-dev/ui/napi-xcomponent-guidelines.md
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
-use crate::log::error;
-use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
-use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_GetXComponentSize;
-use ohos_sys::{
-    ace::xcomponent::native_interface_xcomponent::{
-        OH_NativeXComponent, OH_NativeXComponent_GetTouchEvent, OH_NativeXComponent_TouchEvent,
-    },
-    native_window::OHNativeWindow,
-};
+use core::{ffi::c_void, marker::PhantomData, ptr::NonNull};
+
+use ohos_sys_opaque_types::OHNativeWindow;
+use xcomponent_sys::OH_NativeXComponent;
+#[cfg(target_env = "ohos")]
+use xcomponent_sys::OH_NativeXComponent_TouchEvent;
+
+pub use xcomponent_sys;
 
 mod log;
 
@@ -63,11 +68,26 @@ impl<'a> XComponent<'a> {
         })
     }
 
+    /// Returns the raw `OH_NativeXComponent` pointer.
+    pub fn raw(&self) -> *mut OH_NativeXComponent {
+        self.xcomponent.as_ptr()
+    }
+
+    /// Returns the native window associated with this callback invocation.
+    pub fn native_window(&self) -> NonNull<OHNativeWindow> {
+        self.window
+    }
+
+    #[cfg(target_env = "ohos")]
+    #[cfg_attr(docsrs, doc(cfg(target_env = "ohos")))]
     pub fn get_touch_event(&self) -> Result<OH_NativeXComponent_TouchEvent, i32> {
+        use core::mem::MaybeUninit;
+
+        use crate::log::error;
         let touch_event = unsafe {
             let mut touch_event: MaybeUninit<OH_NativeXComponent_TouchEvent> =
                 MaybeUninit::uninit();
-            let res = OH_NativeXComponent_GetTouchEvent(
+            let res = xcomponent_sys::OH_NativeXComponent_GetTouchEvent(
                 self.xcomponent.as_ptr(),
                 self.window.as_ptr().cast(),
                 touch_event.as_mut_ptr(),
@@ -83,11 +103,13 @@ impl<'a> XComponent<'a> {
     }
 
     /// Returns the size of the XComponent
+    #[cfg(target_env = "ohos")]
+    #[cfg_attr(docsrs, doc(cfg(target_env = "ohos")))]
     pub fn size(&self) -> Size {
         let mut width: u64 = 0;
         let mut height: u64 = 0;
         let res = unsafe {
-            OH_NativeXComponent_GetXComponentSize(
+            xcomponent_sys::OH_NativeXComponent_GetXComponentSize(
                 self.xcomponent.as_ptr(),
                 self.window.as_ptr() as *const c_void,
                 &mut width as *mut _,
@@ -114,9 +136,9 @@ pub enum RegisterCallbackError {
 
 #[cfg(feature = "register")]
 #[cfg_attr(docsrs, doc(cfg(feature = "register")))]
-impl Into<String> for RegisterCallbackError {
-    fn into(self) -> String {
-        format!("{:?}", self)
+impl From<RegisterCallbackError> for String {
+    fn from(value: RegisterCallbackError) -> Self {
+        format!("{value:?}")
     }
 }
 
@@ -133,12 +155,15 @@ impl Into<String> for RegisterCallbackError {
 /// ## Example:
 ///
 /// ```
+/// # #[cfg(target_env = "ohos")]
+/// # mod example {
 /// # use core::ffi::c_void;
 /// # use log::info;
-/// # use ohos_sys::ace::xcomponent::native_interface_xcomponent::{OH_NativeXComponent, OH_NativeXComponent_Callback};
+/// # use napi_ohos::{Env, bindgen_prelude::Object};
+/// # use xcomponent_sys::{OH_NativeXComponent, OH_NativeXComponent_Callback};
 /// // use napi_derive_ohos::module_exports;
 /// // #[module_exports]
-/// fn init(exports: napi_ohos::JsObject, env: napi_ohos::Env) -> napi_ohos::Result<()> {
+/// fn init(exports: Object, env: Env) -> napi_ohos::Result<()> {
 ///     xcomponent::register_xcomponent_callbacks(&exports, &env, &XC_CALLBACKS)
 ///         .expect("Registering Callback failed.");
 ///     Ok(())
@@ -165,21 +190,23 @@ impl Into<String> for RegisterCallbackError {
 /// extern "C" fn on_dispatch_touch_event_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
 ///     info!("on_dispatch_touch_event_cb");
 /// }
+/// # }
 /// ```
-#[cfg(feature = "register")]
+#[cfg(all(feature = "register", target_env = "ohos"))]
 #[cfg_attr(docsrs, doc(cfg(feature = "register")))]
 pub fn register_xcomponent_callbacks(
-    exports: &napi_ohos::JsObject,
+    exports: &napi_ohos::bindgen_prelude::Object,
     env: &napi_ohos::Env,
-    callbacks: &'static ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_Callback,
+    callbacks: &'static xcomponent_sys::OH_NativeXComponent_Callback,
 ) -> Result<(), RegisterCallbackError> {
-    use napi_ohos::NapiRaw;
-    use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_RegisterCallback;
+    use napi_ohos::JsValue;
+    use napi_ohos::bindgen_prelude::{JsObjectValue, Object};
+    use xcomponent_sys::{OH_NATIVE_XCOMPONENT_OBJ, OH_NativeXComponent_RegisterCallback};
 
     let xcomponent_js_object = exports
-        .get_named_property::<napi_ohos::JsObject>("__NATIVE_XCOMPONENT_OBJ__")
+        .get_c_named_property::<Object>(OH_NATIVE_XCOMPONENT_OBJ)
         .map_err(|e| RegisterCallbackError::XcomponentPropertyMissing(e.to_string()))?;
-    let raw = unsafe { xcomponent_js_object.raw() };
+    let raw = xcomponent_js_object.raw();
     let raw_env = env.raw();
     let mut native_xcomponent: *mut OH_NativeXComponent = core::ptr::null_mut();
     let res = unsafe {
