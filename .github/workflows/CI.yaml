@@ -11,21 +11,84 @@ jobs:
     name: Code Quality
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-unknown-linux-ohos
       - run: cargo fmt --check
-      - run: cargo clippy
-  build:
-    strategy:
-      matrix:
-        toolchain: [stable, beta, nightly]
-    name: Build
+      - run: cargo clippy --all-targets --all-features
+      - run: cargo clippy --all-targets --all-features --target aarch64-unknown-linux-ohos
+
+  host-tests:
+    name: Host tests
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@master
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test
+      - run: cargo test --features log
+      - run: cargo test --features keyboard
+      - run: cargo test --doc --all-features
+
+  ohos-check:
+    name: Check aarch64-unknown-linux-ohos
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        features:
+          - ""
+          - "--features log"
+          - "--features register"
+          - "--features keyboard"
+          - "--features api-21"
+          - "--features api-23"
+          - "--all-features"
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.toolchain }}
-      - run: cargo build
-      - name: Test all features
-        run: cargo build --all-features
+          targets: aarch64-unknown-linux-ohos
+      - run: cargo check --target aarch64-unknown-linux-ohos ${{ matrix.features }}
+
+  msrv:
+    name: MSRV (1.85)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@1.85.0
+        with:
+          targets: aarch64-unknown-linux-ohos
+      # The `register` feature is excluded: napi-ohos requires Rust 1.88.
+      - run: cargo check
+      - run: cargo check --target aarch64-unknown-linux-ohos --features keyboard,api-23
+
+  docs:
+    name: Build Documentation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: aarch64-unknown-linux-ohos
+      - run: cargo doc --all-features --no-deps --target aarch64-unknown-linux-ohos
+        env:
+          RUSTDOCFLAGS: "--cfg=docsrs"
+
+  build-result:
+    name: Result
+    runs-on: ubuntu-latest
+    if: always()
+    needs:
+      - code_quality
+      - host-tests
+      - ohos-check
+      - msrv
+      - docs
+    steps:
+      - name: Success
+        if: ${{ !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') }}
+        run: exit 0
+      - name: Failure
+        if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

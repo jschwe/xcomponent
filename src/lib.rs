@@ -1,9 +1,20 @@
 //! An abstraction over the OpenHarmony [XComponent]
 //!
+//! The primary API is the [`XComponentHandler`] trait: implement it on a
+//! (shared) handler object and register it with [`register`] from the napi
+//! module init (feature `register`), or with [`attach_raw`] if you obtained
+//! the raw `OH_NativeXComponent` pointer some other way. The crate registers
+//! all native callbacks (surface lifecycle, touch, key, focus, blur), routes
+//! them to the handler, and deregisters the instance automatically when its
+//! surface is destroyed.
+//!
 //! ## Example
 //! ```
-//! # use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent;
-//! # use core::ffi::c_void;
+//! # #[cfg(target_env = "ohos")]
+//! # mod example {
+//! use core::ffi::c_void;
+//! use xcomponent_sys::OH_NativeXComponent;
+//!
 //! pub extern "C" fn on_surface_created_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
 //!     let xc = xcomponent::XComponent::new(xcomponent, window).expect("Invalid XC");
 //!     let size = xc.size();
@@ -18,26 +29,116 @@
 //!      let touch_event = xc.get_touch_event().unwrap();
 //!      // Handle the touch event ....
 //! }
+//! # }
 //! ```
 //!
 //! ## Features
 //!
 //! * log: Outputs error and diagnostic messages via the `log` crate if enabled.
-//! * register: Add `register_xcomponent_callbacks` function to register XComponent callbacks.
+//! * register: Add [`register`] and [`register_xcomponent_callbacks`] to register XComponent
+//!   callbacks from a napi module init function.
+//! * keyboard: Decode key events into [`keyboard_types::KeyboardEvent`] values delivered via
+//!   `XComponentHandler::on_decoded_key_event`.
+//! * api-21 ... api-23: Forwarded to the corresponding `xcomponent-sys` API-level features.
 //!
 //! [XComponent]: https://gitee.com/openharmony/docs/blob/master/zh-cn/application-dev/ui/napi-xcomponent-guidelines.md
+#![cfg_attr(docsrs, feature(doc_cfg))]
 
-use crate::log::error;
-use core::{ffi::c_void, marker::PhantomData, mem::MaybeUninit, ptr::NonNull};
-use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_GetXComponentSize;
-use ohos_sys::{
-    ace::xcomponent::native_interface_xcomponent::{
-        OH_NativeXComponent, OH_NativeXComponent_GetTouchEvent, OH_NativeXComponent_TouchEvent,
-    },
-    native_window::OHNativeWindow,
-};
+use core::{ffi::c_void, marker::PhantomData, ptr::NonNull};
 
+use xcomponent_sys::OH_NativeXComponent;
+
+#[cfg(feature = "keyboard")]
+#[cfg_attr(docsrs, doc(cfg(feature = "keyboard")))]
+pub use keyboard_types;
+pub use ohos_sys_opaque_types::OHNativeWindow;
+pub use xcomponent_sys;
+
+mod handler;
+mod key_event;
 mod log;
+#[cfg(target_env = "ohos")]
+mod platform;
+mod registry;
+
+pub use handler::XComponentHandler;
+pub use key_event::KeyEvent;
+#[cfg(target_env = "ohos")]
+#[cfg_attr(docsrs, doc(cfg(target_env = "ohos")))]
+pub use platform::attach_raw;
+#[cfg(all(feature = "register", target_env = "ohos"))]
+#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
+pub use platform::{register, register_xcomponent_callbacks};
+
+/// Crate-assigned identity of a registered XComponent instance.
+///
+/// Assigned from a monotonically increasing counter at registration and never
+/// reused, unlike the component pointer address. Suitable as a key in embedder
+/// maps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct XComponentInstanceId(u64);
+
+/// Errors returned by [`attach_raw`].
+///
+/// If one of the later callback registrations fails, the instance is removed
+/// from the crate registry again, but callbacks registered up to that point
+/// remain registered with the platform (there is no unregister API); their
+/// events are ignored.
+#[derive(Debug)]
+pub enum AttachError {
+    /// The component pointer was null.
+    Null,
+    /// The component pointer is already registered.
+    AlreadyRegistered,
+    /// `OH_NativeXComponent_RegisterCallback` failed with the contained status.
+    RegisterCallback(i32),
+    /// `OH_NativeXComponent_RegisterFocusEventCallback` failed with the contained status.
+    RegisterFocusEvent(i32),
+    /// `OH_NativeXComponent_RegisterKeyEventCallback` failed with the contained status.
+    RegisterKeyEvent(i32),
+    /// `OH_NativeXComponent_RegisterBlurEventCallback` failed with the contained status.
+    RegisterBlurEvent(i32),
+}
+
+impl From<AttachError> for String {
+    fn from(value: AttachError) -> Self {
+        format!("{value:?}")
+    }
+}
+
+/// Errors returned by [`register_xcomponent_callbacks`].
+#[cfg(feature = "register")]
+#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
+#[derive(Debug)]
+pub enum RegisterCallbackError {
+    XcomponentPropertyMissing(String),
+    UnwrapXComponentFailed(i32),
+    RegisterCallbackFailed(i32),
+}
+
+#[cfg(feature = "register")]
+impl From<RegisterCallbackError> for String {
+    fn from(value: RegisterCallbackError) -> Self {
+        format!("{value:?}")
+    }
+}
+
+/// Errors returned by [`register`].
+#[cfg(feature = "register")]
+#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
+#[derive(Debug)]
+pub enum RegisterError {
+    XcomponentPropertyMissing(String),
+    UnwrapXComponentFailed(i32),
+    Attach(AttachError),
+}
+
+#[cfg(feature = "register")]
+impl From<RegisterError> for String {
+    fn from(value: RegisterError) -> Self {
+        format!("{value:?}")
+    }
+}
 
 pub struct Size {
     pub width: u64,
@@ -45,9 +146,15 @@ pub struct Size {
     _opaque: [u64; 0],
 }
 
+/// Ephemeral view over the XComponent of the current callback.
+///
+/// Handed to [`XComponentHandler`] methods; only valid for the duration of the
+/// callback. Views can also be constructed manually with [`XComponent::new`]
+/// by embedders using their own callbacks.
 pub struct XComponent<'a> {
     xcomponent: NonNull<OH_NativeXComponent>,
     window: NonNull<OHNativeWindow>,
+    instance_id: Option<XComponentInstanceId>,
     phantom: PhantomData<&'a mut OH_NativeXComponent>,
 }
 
@@ -59,146 +166,40 @@ impl<'a> XComponent<'a> {
         Some(XComponent {
             xcomponent: NonNull::new(xcomponent)?,
             window: NonNull::new(window.cast())?,
+            instance_id: None,
             phantom: PhantomData,
         })
     }
 
-    pub fn get_touch_event(&self) -> Result<OH_NativeXComponent_TouchEvent, i32> {
-        let touch_event = unsafe {
-            let mut touch_event: MaybeUninit<OH_NativeXComponent_TouchEvent> =
-                MaybeUninit::uninit();
-            let res = OH_NativeXComponent_GetTouchEvent(
-                self.xcomponent.as_ptr(),
-                self.window.as_ptr().cast(),
-                touch_event.as_mut_ptr(),
-            );
-            if res != 0 {
-                error!("OH_NativeXComponent_GetTouchEvent failed with {res}");
-                return Err(res);
-            }
-            touch_event.assume_init()
-        };
-
-        Ok(touch_event)
-    }
-
-    /// Returns the size of the XComponent
-    pub fn size(&self) -> Size {
-        let mut width: u64 = 0;
-        let mut height: u64 = 0;
-        let res = unsafe {
-            OH_NativeXComponent_GetXComponentSize(
-                self.xcomponent.as_ptr(),
-                self.window.as_ptr() as *const c_void,
-                &mut width as *mut _,
-                &mut height as *mut _,
-            )
-        };
-        assert_eq!(res, 0, "OH_NativeXComponent_GetXComponentSize failed");
-        Size {
-            width,
-            height,
-            _opaque: [],
+    #[cfg_attr(not(target_env = "ohos"), allow(dead_code))]
+    pub(crate) fn with_id(
+        xcomponent: NonNull<OH_NativeXComponent>,
+        window: NonNull<OHNativeWindow>,
+        instance_id: XComponentInstanceId,
+    ) -> XComponent<'a> {
+        XComponent {
+            xcomponent,
+            window,
+            instance_id: Some(instance_id),
+            phantom: PhantomData,
         }
     }
-}
 
-#[cfg(feature = "register")]
-#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
-#[derive(Debug)]
-pub enum RegisterCallbackError {
-    XcomponentPropertyMissing(String),
-    UnwrapXComponentFailed(i32),
-    RegisterCallbackFailed(i32),
-}
-
-#[cfg(feature = "register")]
-#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
-impl Into<String> for RegisterCallbackError {
-    fn into(self) -> String {
-        format!("{:?}", self)
+    /// Returns the identity of the registered instance this view refers to.
+    ///
+    /// `Some` for views constructed by the crate for [`XComponentHandler`]
+    /// callbacks; `None` for views constructed via [`XComponent::new`].
+    pub fn instance_id(&self) -> Option<XComponentInstanceId> {
+        self.instance_id
     }
-}
 
-/// Register callbacks for the XComponent
-///
-/// This function is intended to be called from the module init function (See Example below).
-/// We currently require the `callbacks` parameter to have a static lifetime, since despite
-/// contrary documentation `OH_NativeXComponent_RegisterCallback` seems to use the address of
-/// `callback` after it has returned.
-///
-///
-///
-///
-/// ## Example:
-///
-/// ```
-/// # use core::ffi::c_void;
-/// # use log::info;
-/// # use ohos_sys::ace::xcomponent::native_interface_xcomponent::{OH_NativeXComponent, OH_NativeXComponent_Callback};
-/// // use napi_derive_ohos::module_exports;
-/// // #[module_exports]
-/// fn init(exports: napi_ohos::JsObject, env: napi_ohos::Env) -> napi_ohos::Result<()> {
-///     xcomponent::register_xcomponent_callbacks(&exports, &env, &XC_CALLBACKS)
-///         .expect("Registering Callback failed.");
-///     Ok(())
-/// }
-///
-/// static XC_CALLBACKS: OH_NativeXComponent_Callback = OH_NativeXComponent_Callback {
-///     OnSurfaceCreated: Some(on_surface_created_cb),
-///     OnSurfaceChanged: Some(on_surface_changed_cb),
-///     OnSurfaceDestroyed: Some(on_surface_destroyed_cb),
-///     DispatchTouchEvent: Some(on_dispatch_touch_event_cb),
-/// };
-///
-/// // Note: `pub` attribute or `#[no_mangle]` are NOT required, since we just register the function
-/// // pointer.
-/// extern "C" fn on_surface_created_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
-///     info!("on_surface_created_cb");
-/// }
-/// extern "C" fn on_surface_changed_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
-///     info!("on_surface_changed_cb");
-/// }
-/// extern "C" fn on_surface_destroyed_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
-///     info!("on_surface_destroyed_cb");
-/// }
-/// extern "C" fn on_dispatch_touch_event_cb(xcomponent: *mut OH_NativeXComponent, window: *mut c_void) {
-///     info!("on_dispatch_touch_event_cb");
-/// }
-/// ```
-#[cfg(feature = "register")]
-#[cfg_attr(docsrs, doc(cfg(feature = "register")))]
-pub fn register_xcomponent_callbacks(
-    exports: &napi_ohos::JsObject,
-    env: &napi_ohos::Env,
-    callbacks: &'static ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_Callback,
-) -> Result<(), RegisterCallbackError> {
-    use napi_ohos::NapiRaw;
-    use ohos_sys::ace::xcomponent::native_interface_xcomponent::OH_NativeXComponent_RegisterCallback;
+    /// Returns the raw `OH_NativeXComponent` pointer.
+    pub fn raw(&self) -> *mut OH_NativeXComponent {
+        self.xcomponent.as_ptr()
+    }
 
-    let xcomponent_js_object = exports
-        .get_named_property::<napi_ohos::JsObject>("__NATIVE_XCOMPONENT_OBJ__")
-        .map_err(|e| RegisterCallbackError::XcomponentPropertyMissing(e.to_string()))?;
-    let raw = unsafe { xcomponent_js_object.raw() };
-    let raw_env = env.raw();
-    let mut native_xcomponent: *mut OH_NativeXComponent = core::ptr::null_mut();
-    let res = unsafe {
-        napi_ohos::sys::napi_unwrap(
-            raw_env,
-            raw,
-            &mut native_xcomponent as *mut *mut OH_NativeXComponent as *mut *mut c_void,
-        )
-    };
-    if res != 0 {
-        return Err(RegisterCallbackError::UnwrapXComponentFailed(res));
+    /// Returns the native window associated with this callback invocation.
+    pub fn native_window(&self) -> NonNull<OHNativeWindow> {
+        self.window
     }
-    let res =
-        // Note: The register function seems to offload the work to some other thread and return early.
-        // so the CBs need to live longer than this function ....
-        // SAFETY: `OH_NativeXComponent_RegisterCallback` will not mutate `callbacks`.
-        unsafe { OH_NativeXComponent_RegisterCallback(native_xcomponent, callbacks as *const _ as *mut _) };
-    if res != 0 {
-        return Err(RegisterCallbackError::RegisterCallbackFailed(res));
-    }
-    Ok(())
 }
